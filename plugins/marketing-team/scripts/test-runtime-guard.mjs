@@ -10,11 +10,14 @@ import { fileURLToPath } from 'node:url';
 const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'runtime-guard.mjs');
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'marketing-runtime-guard-'));
 const transcript = path.join(temp, 'session.jsonl');
+// 계획 게이트는 최근 92일 폴더만 걷는다 · 아래 고정 날짜 폴더(2026-08~10)가 시간이 지나도 창 안에 있게
+// 가드의 「지금」을 2026-11-01 로 고정한다 (2026-12-07 · 08-30 폴더가 창 밖으로 밀려 테스트가 깨졌다)
+const PIN_NOW = ['--import', 'data:text/javascript,Date.now=()=>Date.parse("2026-11-01T00:00:00Z")'];
 const pluginRoot = path.resolve(path.dirname(SCRIPT), '..');
 
 const row = (role, text) => JSON.stringify({ message: { role, content: [{ type: 'text', text }] } });
 const writeTranscript = lines => fs.writeFileSync(transcript, `${lines.join('\n')}\n`);
-const call = (tool_name, tool_input = {}) => spawnSync(process.execPath, [SCRIPT], {
+const call = (tool_name, tool_input = {}) => spawnSync(process.execPath, [...PIN_NOW, SCRIPT], {
   input: JSON.stringify({
     hook_event_name: 'PreToolUse', session_id: 'test-session', transcript_path: transcript,
     cwd: temp, tool_name, tool_input,
@@ -167,7 +170,7 @@ try {
   result = call('Bash', { command: `node "${pluginRoot}/scripts/plan-compiler.mjs" compile "outputs/plan.json"` });
   assert.equal(decision(result), 'none', '승인 전 상태 기계(컴파일) 호출을 막았습니다 — G2 가 열리지 않습니다.');
   writeTranscript([active, plan, approval]);
-  result = spawnSync(process.execPath, [SCRIPT], {
+  result = spawnSync(process.execPath, [...PIN_NOW, SCRIPT], {
     input: JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 'test-session', transcript_path: transcript,
       cwd: os.tmpdir(), tool_name: 'Write', tool_input: { file_path: path.join(temp, 'outputs', '2026-10-21', '043-meta-ad-copy', 'result.md') } }),
     encoding: 'utf8', env: { ...process.env, CLAUDE_PLUGIN_ROOT: pluginRoot, CLAUDE_PROJECT_DIR: temp },
@@ -361,6 +364,49 @@ try {
     assert.equal(decision(result), 'none', '⏸ 대기 중에 현재 단계 마무리(step-done)까지 막았습니다.');
   }
 
+  // ── 체인 정본의 사람 멈춤 자리 (2026-12-06) · ⏸ 화면을 아예 안 내고 넘어가는 경우 ──
+  // 실측 2026-09-14 · 리텐션캠페인에서 064 뒤 휴면 경계를 묻지 않고 065 로 넘어갔다.
+  {
+    const at = (role, text, time) => JSON.stringify({ timestamp: time, message: { role, content: [{ type: 'text', text }] } });
+    const runRel = 'outputs/2026-12-06-리텐션/run-pause.json';
+    fs.mkdirSync(path.join(temp, path.dirname(runRel)), { recursive: true });
+    const steps = [
+      { step: 1, skill: '064', status: 'completed', completed_at: '2026-12-06T10:00:00.000Z' },
+      { step: 2, skill: '065', pause_before: '며칠부터 휴면으로 볼지 사용자가 정한다', status: 'pending' },
+      { step: 3, skill: '073', status: 'pending' },
+    ];
+    fs.writeFileSync(path.join(temp, runRel), JSON.stringify({ steps }));
+    const startStep = n => call('Bash', { command: `node "${pluginRoot}/scripts/run-receipt.mjs" step-start "${runRel}" --step ${n}` });
+    const before = [at('user', '# 마케팅 AI 마케터', '2026-12-06T09:00:00.000Z'), plan, approval];
+
+    writeTranscript([...before, at('assistant', '064 결과입니다. 이어서 065 를 돌립니다.', '2026-12-06T10:00:05.000Z')]);
+    result = startStep(2);
+    assert.equal(decision(result), 'deny', '사람 멈춤 자리를 ⏸ 없이 넘어가게 두었습니다.');
+    assert.match(JSON.parse(result.stdout).hookSpecificOutput.permissionDecisionReason, /휴면/);
+
+    writeTranscript([...before, at('assistant', '⏸ 며칠부터 휴면으로 볼지 정해 주세요.', '2026-12-06T10:00:05.000Z'),
+      at('user', '120일', '2026-12-06T10:01:00.000Z')]);
+    assert.equal(decision(startStep(2)), 'none', '사람이 답한 뒤에도 다음 단계를 막았습니다.');
+
+    // 앞 단계를 끝내기 전의 사람 말은 답으로 치지 않는다
+    writeTranscript([...before, at('user', '알아서 해줘', '2026-12-06T09:59:00.000Z'),
+      at('assistant', '이어서 065 를 돌립니다.', '2026-12-06T10:00:05.000Z')]);
+    assert.equal(decision(startStep(2)), 'deny', '앞 단계가 끝나기 전 말을 멈춤 답으로 쳤습니다.');
+
+    // 멈춤 자리가 아닌 단계는 그대로 연다
+    steps[1].status = 'completed'; steps[1].completed_at = '2026-12-06T10:02:00.000Z';
+    fs.writeFileSync(path.join(temp, runRel), JSON.stringify({ steps }));
+    writeTranscript([...before, at('assistant', '065 결과입니다.', '2026-12-06T10:02:05.000Z')]);
+    assert.equal(decision(startStep(3)), 'none', '멈춤 자리가 아닌 단계까지 막았습니다.');
+
+    // 기록에 시각이 없는 실행 면이면 판정하지 않는다 (벽돌 방지)
+    steps[1].status = 'pending'; delete steps[1].completed_at;
+    fs.writeFileSync(path.join(temp, runRel), JSON.stringify({ steps }));
+    writeTranscript([active, plan, approval, row('assistant', '이어서 065 를 돌립니다.')]);
+    assert.equal(decision(startStep(2)), 'none', '시각이 없는 기록에서 막았습니다.');
+    fs.rmSync(path.join(temp, 'outputs/2026-12-06-리텐션'), { recursive: true, force: true });
+  }
+
   // ── 계획 스코핑 (실측 2026-09-14 · 8장 CRM 체인) ──────────────
   // 옆 단계(이미 승인된 저위험 계획)의 plan.json 이 더 최근이라는 이유로,
   // 규제검토가 필요한 다른 단계의 승인·위험판정을 대신하면 안 된다.
@@ -484,7 +530,7 @@ try {
     const fresh = fs.mkdtempSync(path.join(os.tmpdir(), 'marketing-guard-review-'));
     fs.mkdirSync(path.join(fresh, 'brand'), { recursive: true }); fs.copyFileSync(path.join(pluginRoot, 'brand-templates', 'profile.md'), path.join(fresh, 'brand', 'profile.md'));
     const tr = path.join(fresh, 's.jsonl');
-    const call2 = (tool_name, tool_input) => spawnSync(process.execPath, [SCRIPT], {
+    const call2 = (tool_name, tool_input) => spawnSync(process.execPath, [...PIN_NOW, SCRIPT], {
       input: JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 'r', transcript_path: tr, cwd: fresh, tool_name, tool_input }),
       encoding: 'utf8', env: { ...process.env, CLAUDE_PLUGIN_ROOT: pluginRoot, CLAUDE_PROJECT_DIR: fresh },
     });
@@ -642,7 +688,7 @@ try {
       const T = path.join(ws, 'session.jsonl');
       const stop = (last, extra = {}) => {
         fs.writeFileSync(T, `${[row('user', '# 마케팅 AI 마케터'), row('user', '리뷰 분석해줘'), row('assistant', last)].join('\n')}\n`);
-        const r = spawnSync(process.execPath, [SCRIPT], { input: JSON.stringify({ hook_event_name: 'Stop', transcript_path: T, cwd: ws, ...extra }),
+        const r = spawnSync(process.execPath, [...PIN_NOW, SCRIPT], { input: JSON.stringify({ hook_event_name: 'Stop', transcript_path: T, cwd: ws, ...extra }),
           encoding: 'utf8', env: { ...process.env, CLAUDE_PLUGIN_ROOT: pluginRoot, CLAUDE_PROJECT_DIR: ws } });
         return r.stdout.trim() ? JSON.parse(r.stdout).decision : 'none';
       };
@@ -664,7 +710,7 @@ try {
       // 중간에 상자 없이 낸 계획 · 마지막 답변은 요약 (실측 2026-10-12 · 데스크톱 · 마지막 답변만 봐서 빠져나갔다)
       const 중간 = (mid, last) => {
         fs.writeFileSync(T, `${[row('user', '# 마케팅 AI 마케터'), row('user', '리뷰 분석해줘'), row('assistant', mid), row('assistant', last)].join('\n')}\n`);
-        const r = spawnSync(process.execPath, [SCRIPT], { input: JSON.stringify({ hook_event_name: 'Stop', transcript_path: T, cwd: ws }),
+        const r = spawnSync(process.execPath, [...PIN_NOW, SCRIPT], { input: JSON.stringify({ hook_event_name: 'Stop', transcript_path: T, cwd: ws }),
           encoding: 'utf8', env: { ...process.env, CLAUDE_PLUGIN_ROOT: pluginRoot, CLAUDE_PROJECT_DIR: ws } });
         return r.stdout.trim() ? JSON.parse(r.stdout).decision : 'none';
       };
@@ -693,7 +739,7 @@ try {
       node(path.join(path.dirname(SCRIPT), 'plan-compiler.mjs'), 'approve', planRel);
       fs.writeFileSync(T, `${[row('user', '# 마케팅 AI 마케터'), row('assistant', '[실행 계획]\n계획: 소비자 리뷰 분석\n[승인 요청]\n⏸ 이대로 갈까요?'), row('user', '진행 승인')].join('\n')}\n`);
       const w = file => {
-        const r = spawnSync(process.execPath, [SCRIPT], { input: JSON.stringify({ hook_event_name: 'PreToolUse', transcript_path: T, cwd: ws, tool_name: 'Write', tool_input: { file_path: path.join(ws, dir, file) } }),
+        const r = spawnSync(process.execPath, [...PIN_NOW, SCRIPT], { input: JSON.stringify({ hook_event_name: 'PreToolUse', transcript_path: T, cwd: ws, tool_name: 'Write', tool_input: { file_path: path.join(ws, dir, file) } }),
           encoding: 'utf8', env: { ...process.env, CLAUDE_PLUGIN_ROOT: pluginRoot, CLAUDE_PROJECT_DIR: ws } });
         return r.stdout.trim() ? JSON.parse(r.stdout).hookSpecificOutput : { permissionDecision: 'none' };
       };
@@ -733,7 +779,7 @@ try {
       const screen = ctx.split('<<<\n')[1].split('\n>>>')[0];
       spawnSync(process.execPath, [path.join(path.dirname(SCRIPT), 'plan-compiler.mjs'), 'approve', 'outputs/2026-10-광고애널리틱스/plan.json'], { cwd: ws });
       fs.writeFileSync(T, `${[row('user', '# 마케팅 AI 마케터'), row('assistant', '[실행 계획]\n계획: 광고애널리틱스\n[승인 요청]\n⏸'), row('user', '진행 승인')].join('\n')}\n`);
-      const hook = (inp) => spawnSync(process.execPath, [SCRIPT], { input: JSON.stringify({ transcript_path: T, cwd: ws, ...inp }), encoding: 'utf8', env: { ...process.env, CLAUDE_PLUGIN_ROOT: pluginRoot, CLAUDE_PROJECT_DIR: ws } });
+      const hook = (inp) => spawnSync(process.execPath, [...PIN_NOW, SCRIPT], { input: JSON.stringify({ transcript_path: T, cwd: ws, ...inp }), encoding: 'utf8', env: { ...process.env, CLAUDE_PLUGIN_ROOT: pluginRoot, CLAUDE_PROJECT_DIR: ws } });
       const w = hook({ hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: path.join(folder, '046-roas-budget-rebalance', '046-roas-budget-rebalance.md') } });
       assert.equal(JSON.parse(w.stdout || '{}').hookSpecificOutput?.permissionDecision, 'deny', '대본 진행 중에 결과 파일을 지어 쓰게 두었다');
       const stop = last => { const r = hook({ hook_event_name: 'Stop', last_assistant_message: last }); return r.stdout.trim() ? JSON.parse(r.stdout).decision : 'none'; };
@@ -803,7 +849,7 @@ try {
       fs.writeFileSync(stateFile, JSON.stringify({ screen: '리뷰 200건을 읽었습니다.\n불만 1위는 따가움입니다.', shown: false }));
       const T = path.join(ws, 't.jsonl');
       fs.writeFileSync(T, `${[row('user', '# 마케팅 AI 마케터'), row('user', '진행 승인')].join('\n')}\n`);
-      const stop = last => { const r = spawnSync(process.execPath, [SCRIPT], { input: JSON.stringify({ transcript_path: T, cwd: ws, hook_event_name: 'Stop', last_assistant_message: last }),
+      const stop = last => { const r = spawnSync(process.execPath, [...PIN_NOW, SCRIPT], { input: JSON.stringify({ transcript_path: T, cwd: ws, hook_event_name: 'Stop', last_assistant_message: last }),
         encoding: 'utf8', env: { ...process.env, CLAUDE_PLUGIN_ROOT: pluginRoot, CLAUDE_PROJECT_DIR: ws } }); return r.stdout.trim() ? JSON.parse(r.stdout).decision : 'none'; };
       assert.equal(stop('조건부라 발행 보류합니다.'), 'block', '원고 화면 대신 다른 답을 낸 책 실습을 통과시켰다');
       assert.equal(stop('리뷰 200건을 읽었습니다.\n불만 1위는 따가움입니다.'), 'none', '원고 화면 그대로를 막았다');

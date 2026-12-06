@@ -77,7 +77,7 @@ function transcriptRows(file) {
         // 사람 말이 아니다. 알림 속 「아직」이 WITHDRAW 에 걸려 승인이 풀렸다 (실측 2026-10-14).
         // 승인·철회·⏸ 답 판정 모두 이 행들을 보지 않는다.
         if (role === 'user' && /^\s*<(?:task-notification|system-reminder)>/.test(text)) continue;
-        if (text) rows.push({ role, text });
+        if (text) rows.push({ role, text, at: event.timestamp || null });
       } catch {
         // 손상된 한 줄 때문에 훅 전체를 무력화하지 않는다.
       }
@@ -125,6 +125,30 @@ function openPause(rows) {
   if (rows.slice(lastPause + 1).some(row => row.role === 'user')) return null;
   const line = rows[lastPause].text.split('\n').find(l => l.includes('⏸'));
   return (line || '⏸').trim().slice(0, 80);
+}
+
+/**
+ * 체인 정본의 사람 멈춤 자리(run.json 단계의 pause_before)는 화면에 ⏸ 를 냈는지와 상관없이 지킨다
+ * (2026-12-06 · 실측 2026-09-14 리텐션캠페인에서 ⏸ 화면 자체를 내지 않고 064→065 로 넘어갔다 ·
+ * openPause 는 ⏸ 를 낸 뒤만 본다). 앞 단계를 끝낸 시각 뒤에 사람이 한 말이 있어야 다음 단계를 연다.
+ * 기록에 시각이 하나도 없는 실행 면이면 판정할 수 없으니 막지 않는다 (벽돌 방지).
+ */
+function chainPauseIssue(call, cwd, rows) {
+  const receipt = call.tokens?.[1];
+  const flagAt = (call.tokens || []).indexOf('--step');
+  const n = Number(flagAt >= 0 ? call.tokens[flagAt + 1] : NaN);
+  if (!receipt || !Number.isFinite(n) || n < 2) return null;
+  let run;
+  try { run = JSON.parse(fs.readFileSync(path.resolve(cwd || process.cwd(), receipt), 'utf8')); } catch { return null; }
+  const steps = Array.isArray(run.steps) ? run.steps : [];
+  const target = steps.find(item => item.step === n);
+  const prev = steps.find(item => item.step === n - 1);
+  if (!target?.pause_before || !prev?.completed_at) return null;
+  if (!rows.some(row => row.at)) return null;
+  const done = Date.parse(prev.completed_at);
+  if (rows.some(row => row.role === 'user' && row.at && Date.parse(row.at) > done)) return null;
+  return `체인의 사람 멈춤 자리입니다 (단계 ${prev.step} 스킬 ${prev.skill} 뒤): ${target.pause_before} · ` +
+    '앞 단계 결과와 그 스킬의 「체인 전용 멈춤」 질문을 ⏸ 로 내고, 사용자의 답을 받은 뒤 다시 시도하세요.';
 }
 
 function inside(base, target) {
@@ -883,6 +907,11 @@ function planApproval(cwd, preferId) {
       const pause = openPause(rows);
       if (pause) {
         deny(`직전 화면이 ⏸ 로 멈췄는데 사용자 답 없이 다음 단계로 넘어가려 합니다: "${pause}" · 사용자의 답을 받은 뒤 다시 시도하세요.`);
+        return;
+      }
+      const chainPause = chainPauseIssue(call, cwd, rows);
+      if (chainPause) {
+        deny(chainPause);
         return;
       }
     }

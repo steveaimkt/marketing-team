@@ -27,6 +27,7 @@ import { runChecks } from './output-checks.mjs';
 import { approvalState, normalizeFormatChoice, applyFormatChoice, scopeFormatChoice, frontmatterField, frontmatterFlag, frontmatterList, bookCheck, userSkills,
   planHash, slotOf, slotName, sealedRun, nextSlot, skillDeclarations, skillNeedsData, skillSampleFallback, workInput, outputRun, workspaceOf, workMode, 실무샘플안내, 표시충돌안내 } from './plan-compiler.mjs';
 import { mergeRequiredReviews, requiredReviewsForExecution } from './review-policy.mjs';
+import { compileChain } from './chain-compiler.mjs';
 import { appendEvent } from './orchestrator-events.mjs';
 import { identifierLikeHeaders } from './pii-check.mjs';
 
@@ -311,9 +312,12 @@ function validateApprovedPlan(receiptFile, skillRows, outputRows, requiredRows, 
     if (!requiredRows.some(row => row.kind === kind && (kind !== 'business' || row.perspective === perspective)))
       throw new Error(`승인한 계획의 검토가 required_reviews 에 없습니다: ${key}`);
   }
+  let graphNodes = [];
+  try { graphNodes = compileChain(plan).nodes || []; } catch { graphNodes = []; }
   const steps = (plan.steps || []).map((step, index) => ({
     step: index + 1,
     skill: String(step.skill || '').trim(),
+    ...(graphNodes[index]?.pause_before ? { pause_before: graphNodes[index].pause_before } : {}),
     status: 'pending',
     inputs: (step.inputs || []).map(String),
     outputs: (step.outputs || []).map(String),
@@ -635,6 +639,19 @@ function reviewKey(value) {
   return `${value.kind}:${value.perspective || ''}:${value.artifact || ''}`;
 }
 
+/** 검토 보고서의 지적(번호 줄)만 모아 지문을 낸다 · 번호·공백·따옴표 차이는 같은 지적으로 본다. 지적이 없으면 null */
+function findingsFingerprint(abs) {
+  let text = '';
+  try { text = fs.readFileSync(abs, 'utf8'); } catch { return null; }
+  const lines = text.split(/\r?\n/)
+    .map(line => (line.match(/^\s*\d+[.)]\s+(.+)$/) || [])[1])
+    .filter(Boolean)
+    .map(line => line.replace(/["'“”‘’「」`*]/g, '').replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+    .sort();
+  return lines.length ? crypto.createHash('sha256').update(lines.join('\n')).digest('hex') : null;
+}
+
 async function start(file) {
   if (!fs.existsSync(file)) fail('AI가 먼저 run.json 초안을 써야 합니다. docs/실행-영수증.md의 뼈대를 사용하세요.');
   const draft = readJson(file);
@@ -769,6 +786,20 @@ async function recordReview(file, args) {
     if (limit > 0 && row.round > limit && !args['user-ok'])
       fail(`${label} 검토를 이미 ${limit}번 했습니다 · 더 고치지 말고 남은 지적을 사용자에게 보여 주고 어떻게 할지 물으세요. ` +
         `사용자가 한 번 더 고치라고 답했을 때만 --user-ok 를 붙여 다시 봉인합니다.`);
+    // 같은 결과가 두 번이면 멈춘다 (2026-12-06) · 횟수 예산만 보면 같은 지적에 검토 한 바퀴를 더 쓴다.
+    // 산출물을 안 고치고 다시 받았거나, 고쳤는데 지적(번호 줄)이 그대로면 더 돌려도 수렴하지 않는다.
+    if (prev?.escalated && !args['user-ok'])
+      fail(`${label} 검토가 지난번에 같은 결과로 멈췄습니다 · 남은 지적을 사용자에게 보여 주고 어떻게 할지 물으세요. ` +
+        `사용자가 한 번 더 고치라고 답했을 때만 --user-ok 를 붙여 다시 봉인합니다.`);
+    row.findings_sha256 = findingsFingerprint(resolveRef(args.report, { workspaceOnly: true }).abs);
+    const passed = status === 'approved' || status === 'pass';
+    const prevPassed = prev && (prev.status === 'approved' || prev.status === 'pass');
+    const sameResult = prev && !prevPassed && !passed && !args['user-ok'] && (
+      prev.artifact_sha256 === row.artifact_sha256 ? '산출물을 고치지 않고 다시 검토했습니다'
+        : row.findings_sha256 && prev.findings_sha256 === row.findings_sha256 ? '고친 뒤에도 같은 지적이 다시 나왔습니다'
+          : null);
+    const overLimit = !passed && limit > 0 && row.round >= limit && !args['user-ok'];
+    if (sameResult || overLimit) row.escalated = sameResult ? 'same-result' : 'round-limit';
     run.reviews = (run.reviews || []).filter(item => reviewKey(item) !== key);
     run.reviews.push(row);
     run.status = 'running';
@@ -779,10 +810,11 @@ async function recordReview(file, args) {
     writeJson(file, run);
     emit(file, run, 'review.recorded', { kind, perspective: row.perspective || null, review_status: status, artifact: row.artifact, round: row.round });
     console.log(`✅ 검토 봉인 · ${label} · ${status} · ${row.round}번째`);
-    const passed = status === 'approved' || status === 'pass';
-    if (!passed && limit > 0 && row.round >= limit && !args['user-ok']) {
-      emit(file, run, 'review.escalated', { kind, perspective: row.perspective || null, artifact: row.artifact, round: row.round });
-      console.log(`🟡 ${label} 검토가 ${row.round}번째에도 통과하지 못했습니다 · 더 고치지 말고 남은 지적을 사용자에게 보여 주고 어떻게 할지 물으세요.`);
+    if (row.escalated) {
+      emit(file, run, 'review.escalated', { kind, perspective: row.perspective || null, artifact: row.artifact, round: row.round, reason: row.escalated });
+      console.log(sameResult
+        ? `🟡 ${label} · ${sameResult} · 더 돌려도 같은 결과입니다. 더 고치지 말고 남은 지적을 사용자에게 보여 주고 어떻게 할지 물으세요.`
+        : `🟡 ${label} 검토가 ${row.round}번째에도 통과하지 못했습니다 · 더 고치지 말고 남은 지적을 사용자에게 보여 주고 어떻게 할지 물으세요.`);
     }
   } catch (error) {
     fail(error.message);
@@ -1038,6 +1070,11 @@ async function finalize(file, args) {
     emit(file, run, status === 'completed' ? 'run.completed' : 'run.stopped', { final_status: status });
     for (const warning of result.sourceChanges) console.warn(`🟡 ${warning}`);
     for (const note of result.notes || []) console.warn(`🟡 ${note}`);
+    // 학습 (2026-12-06) · 사용자에게 올라간 지적은 다음에도 걸린다. G5 에서 한 번 묻고 남기게 한다.
+    const raised = (run.reviews || []).filter(item => item.escalated);
+    if (raised.length)
+      console.warn(`🟡 이번 실행에서 검토 ${raised.map(item => `${item.kind}${item.perspective ? `:${item.perspective}` : ''}`).join(' · ')} 가 사용자에게 올라갔습니다 · ` +
+        'G5 에서 그 지적을 다음부터 지킬 방식으로 남길지 ⏸ 로 한 번 묻습니다 (docs/G3-분기절차.md §11).');
     console.log(`✅ 실행 봉인 · ${run.run_id} · ${status}`);
   } catch (error) {
     fail(error.message);

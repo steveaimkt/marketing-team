@@ -7,6 +7,16 @@ assert.equal(canonicalChains().size, 17, '카테고리 10개 + 교차 체인 7�
 assert.equal(canonicalChains().get('콘텐츠프로덕션').variants.length, 2, '선택 분기를 두 변형으로 컴파일해야 한다.');
 // 2026-09-15 · 광고애널리틱스는 045 → 046 → 043 으로 정리돼 괄호 분기가 없다 (콘텐츠프로덕션이 분기 케이스를 지킨다).
 assert.equal(canonicalChains().get('광고애널리틱스').variants.length, 1, '분기 없는 체인은 변형 하나여야 한다.');
+// 사람 멈춤 (2026-12-06) · 문서 표의 ⏸ 사람 자리가 그래프 노드에 실린다
+{
+  const pauses = canonicalChains().get('리텐션캠페인').pauses;
+  assert.deepEqual(pauses.map(p => p.after), [['064']], '리텐션캠페인은 064 뒤에서 멈춰야 한다.');
+  const retention = compileChain({ chain: '리텐션캠페인', steps: ['064', '065', '073', '075', '077'].map((skill, i, all) => ({
+    skill, outputs: [`o${i}`], inputs: i ? [`o${i - 1}`] : [] })) });
+  assert.deepEqual(retention.nodes.filter(n => n.pause_before).map(n => n.skill), ['065'], '멈춤은 065 앞 한 자리여야 한다.');
+  assert.match(retention.nodes[1].pause_before, /휴면/);
+  assert.ok(!compileChain({ steps: [{ skill: '045' }, { skill: '046' }] }).nodes.some(n => n.pause_before), '멈춤 없는 체인에 멈춤이 생겼다.');
+}
 
 // 2단계부터 직전 산출물을 입력에 받는다 (P1 · 2026-08-30) — 안 이으면 그래프가 아니라 나열이다.
 const make = (skills, extra = {}) => ({

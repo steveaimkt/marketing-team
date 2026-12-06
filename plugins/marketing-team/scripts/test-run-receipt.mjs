@@ -78,14 +78,20 @@ try {
     assert.ok(!first.usage.warnings.some(w => /검토 라운드/.test(w)), '평범한 실행에 라운드 초과 경고가 뜨면 안 된다');
     const loop = 'outputs/2026-08-30/043-meta-ad-copy/run-99.json';
     fs.copyFileSync(path.join(temp, receipt), path.join(temp, loop));
+    const original = fs.readFileSync(path.join(temp, out), 'utf8');
+    let revision = 0;
+    const revise = () => fs.writeFileSync(path.join(temp, out), `${original}고침 ${++revision}\n`);
     const brand = (...extra) => run('review', loop, '--kind', 'business', '--perspective', '브랜드', '--status', 'rejected',
       '--report', 'outputs/2026-08-30/043-meta-ad-copy/review-브랜드.md', '--artifact', out, ...extra);
+    revise();
     let r = brand();
     assert.equal(r.status, 0, r.stderr || r.stdout);
     assert.doesNotMatch(r.stdout, /통과하지 못했습니다/, '2번째에는 아직 묻지 않는다');
+    revise();
     r = brand();
     assert.equal(r.status, 0, r.stderr || r.stdout);
     assert.match(r.stdout, /3번째에도 통과하지 못했습니다/, '예산 번째에 통과 못 하면 사용자에게 묻게 한다');
+    revise();
     r = brand();
     assert.notEqual(r.status, 0, '예산을 넘긴 검토는 사용자 답 없이 봉인하지 않는다');
     assert.match(r.stderr, /이미 3번 했습니다/);
@@ -95,6 +101,57 @@ try {
     assert.equal(looped.reviews.find(x => x.perspective === '브랜드' && x.artifact.endsWith(out)).round, 4);
     assert.equal(looped.usage.review_rounds, 4);
     fs.rmSync(path.join(temp, loop));
+
+    // 같은 결과가 두 번이면 예산 전이라도 멈춘다 (2026-12-06)
+    const loopReport = 'outputs/2026-08-30/043-meta-ad-copy/review-브랜드-루프.md';
+    const sameRun = (name) => {
+      const file = `outputs/2026-08-30/043-meta-ad-copy/${name}`;
+      const copy = { ...first, budget: { ...first.budget, review_rounds: 9 } };
+      fs.writeFileSync(path.join(temp, file), JSON.stringify(copy, null, 2));
+      return (...extra) => run('review', file, '--kind', 'business', '--perspective', '브랜드', '--status', 'rejected',
+        '--report', loopReport, '--artifact', out, ...extra);
+    };
+    // ① 산출물을 안 고치고 다시 받는다
+    fs.writeFileSync(path.join(temp, loopReport), '[AI 사업검토자 · 브랜드] 반려\n  1. "업계 1위" · 근거가 없다 → 뺀다\n');
+    let again = sameRun('run-98.json');
+    revise();
+    r = again();
+    assert.equal(r.status, 0, r.stderr || r.stdout);
+    assert.doesNotMatch(r.stdout, /더 돌려도 같은 결과/, '앞 회차가 승인이면 같은 결과가 아니다');
+    r = again();
+    assert.equal(r.status, 0, r.stderr || r.stdout);
+    assert.match(r.stdout, /산출물을 고치지 않고 다시 검토했습니다/, '안 고친 산출물 재검토를 알아채지 못했습니다');
+    r = again();
+    assert.notEqual(r.status, 0, '같은 결과로 멈춘 뒤에는 사용자 답 없이 봉인하지 않는다');
+    assert.match(r.stderr, /같은 결과로 멈췄습니다/);
+    r = again('--user-ok');
+    assert.equal(r.status, 0, r.stderr || r.stdout);
+    let sealed = JSON.parse(fs.readFileSync(path.join(temp, 'outputs/2026-08-30/043-meta-ad-copy/run-98.json'), 'utf8'));
+    assert.equal(sealed.reviews.find(x => x.perspective === '브랜드' && x.artifact.endsWith(out)).escalated, undefined, '--user-ok 회차는 올림 표시를 지운다');
+    fs.rmSync(path.join(temp, 'outputs/2026-08-30/043-meta-ad-copy/run-98.json'));
+    // ② 고쳤는데 같은 지적이 다시 나온다 (번호 · 공백 · 따옴표 차이는 같은 지적)
+    again = sameRun('run-97.json');
+    revise();
+    r = again();
+    assert.equal(r.status, 0, r.stderr || r.stdout);
+    revise();
+    fs.writeFileSync(path.join(temp, loopReport), '[AI 사업검토자 · 브랜드] 반려\n1)  「업계 1위」 · 근거가 없다 → 뺀다\n');
+    r = again();
+    assert.equal(r.status, 0, r.stderr || r.stdout);
+    assert.match(r.stdout, /같은 지적이 다시 나왔습니다/, '고친 뒤 같은 지적을 알아채지 못했습니다');
+    // ③ 지적이 달라지면 계속 돈다
+    revise();
+    fs.writeFileSync(path.join(temp, loopReport), '[AI 사업검토자 · 브랜드] 반려\n  1. "최저가" · 비교 기준이 없다 → 기준을 붙인다\n');
+    r = again('--user-ok');
+    assert.equal(r.status, 0, r.stderr || r.stdout);
+    revise();
+    fs.writeFileSync(path.join(temp, loopReport), '[AI 사업검토자 · 브랜드] 반려\n  1. "무료" · 조건이 빠졌다 → 조건을 붙인다\n');
+    r = again();
+    assert.equal(r.status, 0, r.stderr || r.stdout);
+    assert.doesNotMatch(r.stdout, /더 돌려도 같은 결과/, '지적이 달라졌는데 멈췄습니다');
+    fs.rmSync(path.join(temp, 'outputs/2026-08-30/043-meta-ad-copy/run-97.json'));
+    fs.rmSync(path.join(temp, loopReport));
+    fs.writeFileSync(path.join(temp, out), original);
   }
 
   fs.writeFileSync(path.join(temp, 'logs', 'build-log.md'), [

@@ -30,7 +30,13 @@ export function canonicalChains() {
     const name = clean((text.match(/^chain:\s*(.+)$/m) || [])[1]);
     const expression = clean((text.match(/^chain_steps:\s*(.+)$/m) || [])[1]);
     const description = clean((text.match(/^chain_desc:\s*(.+)$/m) || [])[1]);
-    if (name && expression) chains.set(name, { name, expression, description, variants: variantsOf(expression), source: path.relative(ROOT, file) });
+    // 사람 멈춤 (2026-12-06) · 「064 · 무엇을 묻나」 · 이 스킬이 끝난 뒤 사람 답 없이 다음 단계를 열지 않는다.
+    // 문서 표(docs/G3-분기절차.md §8)의 ⏸ 사람 자리를 기계가 읽는 자리 · 실측 2026-09-14 리텐션캠페인에서 건너뜀.
+    const pauses = [...text.matchAll(/^chain_pause_after:\s*(.+)$/gm)].map(m => {
+      const [ids, ...rest] = m[1].split('·');
+      return { after: idsOf(ids), ask: clean(rest.join('·')) };
+    }).filter(p => p.after.length);
+    if (name && expression) chains.set(name, { name, expression, description, variants: variantsOf(expression), pauses, source: path.relative(ROOT, file) });
   }
   const cross = path.join(SKILLS, 'CHAINS.md');
   const text = fs.readFileSync(cross, 'utf8');
@@ -38,7 +44,7 @@ export function canonicalChains() {
     const match = line.match(/^\|\s*\*\*(.+?)\*\*\s*\|\s*`([^`]+)`\s*\|\s*(.+?)\s*\|$/);
     if (!match) continue;
     const [, name, expression, description] = match;
-    chains.set(name, { name, expression, description, variants: variantsOf(expression), source: '100-skills/CHAINS.md' });
+    chains.set(name, { name, expression, description, variants: variantsOf(expression), pauses: [], source: '100-skills/CHAINS.md' });
   }
   cached = chains;
   return chains;
@@ -128,7 +134,12 @@ export function compileChain(plan) {
   return {
     schema: 'marketing-team.chain/v1',
     chain: named?.name || plan.chain || null,
-    nodes: steps.map(step => ({ step: step.step, skill: step.skill })),
+    // 정본 체인의 사람 멈춤 자리면 다음 단계 노드에 pause_before 를 싣는다 · run-receipt 가 단계에 옮기고 runtime-guard 가 막는다
+    nodes: steps.map((step, index) => {
+      const prev = index ? steps[index - 1].skill : null;
+      const pause = prev && (named?.pauses || []).find(p => p.after.includes(prev));
+      return { step: step.step, skill: step.skill, ...(pause ? { pause_before: pause.ask || '사람 확인' } : {}) };
+    }),
     edges,
     warnings,
     issues,
