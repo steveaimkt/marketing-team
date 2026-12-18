@@ -269,6 +269,14 @@ if (IS_DIST && fs.existsSync(orch)) {
   }
 }
 
+// 모든 계열이 「계열별로 쓰는 회사 정보」 표에 있어야 한다 · 본문에 프로필 칸이 없는 스킬은 이 표로만 맞춤화된다
+const g1 = path.join(ROOT, 'skills', 'ai-marketer', '참조', 'G1-파악.md');
+if (fs.existsSync(g1)) {
+  const t = fs.readFileSync(g1, 'utf8');
+  for (const cat of new Set(skills.map(s => s.cat)))
+    if (!t.includes(`| \`${cat}\` |`)) add(cat, 'ERR', `계열별 회사 정보 표에 없는 계열: ${cat}`);
+}
+
 const err = issues.filter(i => i.sev === 'ERR'), warn = issues.filter(i => i.sev === 'WARN');
 console.log(`검사 ${skills.length}개 스킬 · 🔴 ERR ${err.length} · 🟡 WARN ${warn.length}\n`);
 const by = {};
