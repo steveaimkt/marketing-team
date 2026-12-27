@@ -165,6 +165,8 @@ claude plugin install marketing-team@marketing-team --scope project
 
 > **업데이트.** 데스크톱 앱은 「Sync automatically」를 켜 두면 새 버전이 알아서 들어온다. 바로 받으려면 마켓플레이스에서 「Check for updates」를 누른 뒤 **새 대화를 연다.**
 
+> **`npx skills add` 로는 설치하지 않는다.** 진입 스킬 3개만 복사되고 업무 스킬 100개, 검토 담당, 실행 스크립트가 빠져 제대로 작동하지 않는다. 위의 플러그인 설치 방법만 지원한다.
+
 ## 할 수 있는 일 100가지
 
 <!-- STATS:START -->
